@@ -27,7 +27,7 @@
       email: "info@visioninfraindia.com",                                                    /* EDIT */
       website: "https://www.visioninfraindia.com/"                                            /* EDIT */
     };
-    const APP_VERSION = "VR 8.1";   /* dashboard build version shown in footer */
+    const APP_VERSION = "VR 8.2";   /* dashboard build version shown in footer */
   </script>
   <style>
     :root {
@@ -8238,18 +8238,41 @@
        R2 = PivotTable of the above by Fleet / Make / Model, case-insensitive, with
        Cost/Hr = cost/running recomputed at group level (not averaged). */
     REPORTS.pmmonthly = (function () {
-      // 'Log Entry' columns
+      /* 'Log Entry' columns.
+         The 2026 ERP export renamed most of these, so each entry lists the NEW name
+         first and keeps the legacy name after it — historical dumps still open.
+         mapCols matches exactly first, then by substring scanning headers left to
+         right, so the leading alias wins. */
       const LOGC = {
-        dc: ['dc'], dcDesc: ['dcdesc'], docNo: ['docno'], date: ['date'],
-        saleOrder: ['saleorderno'], client: ['partyname'], siteCode: ['sitecode'],
-        siteLoc: ['sitelocation'], eqp: ['equipmentnumber'], desc: ['description'],
-        make: ['make'], model: ['model'], chasis: ['chasisno'], fleet: ['fleettype'],
-        shift: ['shift'], startRd: ['startreading'], endRd: ['endreading'],
-        runHrs: ['runninghrs'], status: ['status'], remark: ['remark'],
-        production: ['production'], hds: ['hdsissueqty', 'hsdissueqty'],
-        hsdCons: ['hsdconsumption'], fuelAvg: ['fuelavrage', 'fuelaverage'],
-        operators: ['operatorcount'], mcGr: ['mcgr'], postFlag: ['postflag']
+        dc: ['dc'], dcDesc: ['dcdesc'], docNo: ['docno'], date: ['date', 'actdate'],
+        saleOrder: ['wrkordr', 'saleorderno'],
+        client: ['partyname'],
+        siteCode: ['imloc', 'sitecode'],
+        siteLoc: ['locationname', 'sitelocation'],
+        eqp: ['equipmentnumber', 'machinecode'],
+        desc: ['itemdescription', 'description'],
+        make: ['make'],
+        model: ['modnum', 'model'],
+        chasis: ['chesno', 'chasisno'],
+        astype: ['astype', 'assettype'],                       // equipment category
+        fleet: ['fleettp', 'fleettype'],
+        shift: ['shiftcd', 'shift'],
+        startRd: ['startrd', 'startreading'],
+        endRd: ['endrd', 'endreading'],
+        runHrs: ['runninghrs', 'runinghr'],
+        status: ['status', 'mcstatus'],
+        remark: ['remakes', 'remark'],
+        production: ['producti', 'production'],
+        hds: ['hsdfilqt', 'hdsissueqty', 'hsdissueqty'],
+        hsdCons: ['hsdconsu', 'hsdconsumption'],
+        fuelAvg: ['fuelaver', 'fuelavrage', 'fuelaverage'],
+        operators: ['oprtcnt', 'operatorcount'],
+        mcGr: ['mcgr'], postFlag: ['postflag']
       };
+      /* FLEETTP arrives as '-' or blank throughout the 2026 dump, which would collapse
+         every fleet-type grouping into one bucket, so ASTYPE (the equipment category)
+         is used whenever the fleet-type cell carries no real value. */
+      const isBlankish = v => !v || /^[-–—\s.]*$/.test(String(v));
       // 'Master sheet' (spare parts) columns
       const MATC = {
         eqp: ['equipment'], eqpDesc: ['equipmentdescription'], assetType: ['assettype'],
@@ -8269,6 +8292,14 @@
       let LOG_SHEET = { name: 'Log Entry', headers: [], rows: [], eqIdx: -1 };
       let MAT_SHEET = { name: 'Master sheet', headers: [], rows: [], eqIdx: -1 };
       const upk = v => String(v == null ? '' : v).trim().toUpperCase();
+      /* Fleet type, else equipment category. Keeps the reference's INDEX/MATCH
+         semantics — the value is taken from the first log row for that machine. */
+      const pickFleet = (r, lm) => {
+        const ft = lm.fleet != null ? String(r[lm.fleet] == null ? '' : r[lm.fleet]).trim() : '';
+        if (!isBlankish(ft)) return ft;
+        const at = lm.astype != null ? String(r[lm.astype] == null ? '' : r[lm.astype]).trim() : '';
+        return isBlankish(at) ? '' : at;
+      };
       const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
       const mLabel = d => (d instanceof Date && !isNaN(d)) ? MON[d.getMonth()] + '-' + d.getFullYear() : '\u2014';
 
@@ -8285,18 +8316,29 @@
         return ka < kb ? -1 : ka > kb ? 1 : (a < b ? -1 : a > b ? 1 : 0);
       }
 
-      function sheetAoa(wb, tokens, fallbackIdx) {
+      /* Resolve a source sheet by name, then by position.
+         `required` controls what happens when neither works. The log sheet is required,
+         so it falls back to the first sheet. The spares sheet is NOT: the 2026 export
+         ships a single 'Sheet1', and silently treating that as the spares sheet both
+         ran the materials pass over the shift log and produced two export tabs called
+         'Sheet1' — which ExcelJS rejects with "Worksheet name already exists". */
+      function sheetAoa(wb, tokens, fallbackIdx, required) {
         const names = wb.SheetNames || [];
         let name = null;
         for (const t of tokens) { name = names.find(n => norm(n) === t); if (name) break; }
         if (!name) for (const t of tokens) { name = names.find(n => norm(n).includes(t)); if (name) break; }
-        if (!name) name = names[fallbackIdx] || names[0];
+        if (!name) name = names[fallbackIdx] || (required ? names[0] : null);
+        if (!name) return { name: null, aoa: [] };
         return { name, aoa: aoaOf(wb.Sheets[name]) };
       }
 
       function process(wb) {
+        // Reset the echo sheets: these are module-level, so without this a dump that
+        // has no spares sheet would still export the previous upload's spares tab.
+        LOG_SHEET = { name: 'Log Entry', headers: [], rows: [], eqIdx: -1 };
+        MAT_SHEET = { name: 'Master sheet', headers: [], rows: [], eqIdx: -1 };
         // ---- Log Entry (shift log, the primary source) ----
-        const L = sheetAoa(wb, ['logentry', 'log'], 0);
+        const L = sheetAoa(wb, ['logentry', 'log'], 0, true);
         if (!L.aoa.length) throw new Error('The Log Entry sheet is empty.');
         const lhi = findHeader(L.aoa, ['equipmentnumber', 'runninghrs', 'sitecode', 'fleettype']);
         const lh = (L.aoa[lhi] || []).map(String); const lm = mapCols(lh, LOGC);
@@ -8308,7 +8350,8 @@
         // ---- Master sheet (spare parts issues) — optional but expected ----
         const M = sheetAoa(wb, ['mastersheet', 'master'], 1);
         let mm = {}, mhi = 0, mh = [];
-        const hasMat = M.aoa.length > 1;
+        // Only treat it as the spares sheet if it is a DIFFERENT sheet from the log.
+        const hasMat = M.aoa.length > 1 && M.name !== L.name;
         if (hasMat) {
           mhi = findHeader(M.aoa, ['equipment', 'issuedamount', 'materialno']);
           mh = (M.aoa[mhi] || []).map(String); mm = mapCols(mh, MATC);
@@ -8363,7 +8406,7 @@
               eqp: eq, k: k,
               // INDEX/MATCH pulls attributes from the FIRST matching log row
               desc: String(r[lm.desc] == null ? '' : r[lm.desc]).trim(),
-              fleet: String(r[lm.fleet] == null ? '' : r[lm.fleet]).trim(),
+              fleet: pickFleet(r, lm),
               make: String(r[lm.make] == null ? '' : r[lm.make]).trim(),
               model: String(r[lm.model] == null ? '' : r[lm.model]).trim(),
               client: String(r[lm.client] == null ? '' : r[lm.client]).trim(),
@@ -8696,9 +8739,22 @@
         const DATE_H = /(^|_)date($|_)|docdate|datestmp|date_stmp/i;
         const TIME_H = /time|shift_hrs|shifthrs/i;
         const MONEY_H = /(amount|rate|cost|value)/i;
+        /* Source tab names come from whatever the ERP called its sheets, so they are
+           sanitised to what Excel accepts (no : \ / ? * [ ], 31 chars) and made unique
+           within the workbook. Without this, a dump whose sheets collide with an
+           existing tab aborts the whole export with "Worksheet name already exists". */
+        function safeSheetName(raw) {
+          let n = String(raw == null ? '' : raw).replace(/[:\\\/?*\[\]]/g, ' ').trim().slice(0, 31);
+          if (!n) n = 'Source';
+          const used = new Set(wb.worksheets.map(w => w.name));
+          if (!used.has(n)) return n;
+          const base = n.slice(0, 27);
+          let i = 2; while (used.has(base + ' (' + i + ')')) i++;
+          return base + ' (' + i + ')';
+        }
         function writeRawSheet(src) {
           if (!src || !src.headers.length) return;
-          const ws = wb.addWorksheet(src.name, { views: [{ state: 'frozen', ySplit: 1 }] });
+          const ws = wb.addWorksheet(safeSheetName(src.name), { views: [{ state: 'frozen', ySplit: 1 }] });
           const H = src.headers, n = H.length;
           const hr = ws.getRow(1); H.forEach((h, i) => hCell(hr.getCell(i + 1), h)); hr.commit && hr.commit();
           // Clock/duration columns are stored as a fraction of a day, not a date:
